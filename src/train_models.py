@@ -14,6 +14,7 @@ import pandas as pd
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from tensorflow import keras
+from tensorflow.keras import regularizers
 import tensorflow as tf
 
 SEED = 42
@@ -63,30 +64,61 @@ linear_pred_norm = linear_model.predict(
     x_test.reshape(len(x_test), -1)
 )
 
-lstm_model = keras.Sequential([
-    keras.Input(shape=(LOOKBACK, len(FEATURE_COLS))),
-    keras.layers.LSTM(32),
-    keras.layers.Dropout(0.1),
-    keras.layers.Dense(HORIZON),
-])
-lstm_model.compile(optimizer="adam", loss="mse")
+SEEDS = [42, 2024, 2026]
+all_histories = []
+lstm_predictions = []
 
-early_stopping = keras.callbacks.EarlyStopping(
-    monitor="val_loss",
-    patience=10,
-    restore_best_weights=True,
-)
+def build_lstm_model(seed):
+    keras.utils.set_random_seed(seed)
+    model = keras.Sequential([
+        keras.Input(shape=(LOOKBACK, len(FEATURE_COLS))),
+        keras.layers.LSTM(
+            16,
+            kernel_regularizer=regularizers.l2(0.001),
+        ),
+        keras.layers.Dropout(0.2),
+        keras.layers.Dense(
+            HORIZON,
+            kernel_regularizer=regularizers.l2(0.001),
+        ),
+    ])
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=0.001),
+        loss="mse",
+    )
+    return model
 
-history = lstm_model.fit(
-    x_train,
-    y_train,
-    validation_data=(x_val, y_val),
-    epochs=100,
-    batch_size=16,
-    verbose=1,
-    callbacks=[early_stopping],
-)
-lstm_pred_norm = lstm_model.predict(x_test, verbose=0)
+for seed in SEEDS:
+    tf.keras.backend.clear_session()
+    model = build_lstm_model(seed)
+    callbacks = [
+        keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=20,
+            min_delta=1e-4,
+            restore_best_weights=True,
+        ),
+        keras.callbacks.ReduceLROnPlateau(
+            monitor="val_loss",
+            factor=0.5,
+            patience=5,
+            min_lr=1e-5,
+        ),
+    ]
+    history = model.fit(
+        x_train,
+        y_train,
+        validation_data=(x_val, y_val),
+        epochs=120,
+        batch_size=16,
+        verbose=0,
+        callbacks=callbacks,
+    )
+    all_histories.append(history.history)
+    lstm_predictions.append(model.predict(x_test, verbose=0))
+    print(f"Finished LSTM seed {seed},epochs={len(history.history['loss'])}")
+
+lstm_pred_norm = np.mean(lstm_predictions, axis=0)
 
 soil_min = df["soil_moisture_denoised"].min()
 soil_max = df["soil_moisture_denoised"].max()
@@ -169,11 +201,20 @@ plot_forecast(
     FIG_DIR / "06_model_comparison.png",
 )
 
-loss_df = pd.DataFrame(history.history)
+min_epochs = min(len(item["loss"]) for item in all_histories)
+train_loss = np.mean(
+    [item["loss"][:min_epochs] for item in all_histories],
+    axis=0,
+)
+val_loss = np.mean(
+    [item["val_loss"][:min_epochs] for item in all_histories],
+    axis=0,
+)
+
 fig, ax = plt.subplots(figsize=(9, 5))
-ax.plot(loss_df["loss"], label="Training Loss")
-ax.plot(loss_df["val_loss"], label="Validation Loss")
-ax.set_title("LSTM Training and Validation Loss")
+ax.plot(train_loss, label="Training Loss")
+ax.plot(val_loss, label="Validation Loss")
+ax.set_title("LSTM Ensemble Training and Validation Loss")
 ax.set_xlabel("Epoch")
 ax.set_ylabel("Mean Squared Error")
 ax.grid(alpha=0.3)
@@ -181,7 +222,6 @@ ax.legend()
 fig.tight_layout()
 fig.savefig(FIG_DIR / "07_lstm_training_loss.png", dpi=180)
 plt.close(fig)
-
 hours = np.arange(1, HORIZON + 1)
 linear_mae = np.mean(np.abs(y_test_real - linear_pred), axis=0)
 lstm_mae = np.mean(np.abs(y_test_real - lstm_pred), axis=0)
@@ -197,6 +237,25 @@ ax.grid(alpha=0.3)
 ax.legend()
 fig.tight_layout()
 fig.savefig(FIG_DIR / "08_error_by_horizon.png", dpi=180)
+plt.close(fig)
+
+hours = np.arange(1, HORIZON + 1)
+mean_actual = y_test_real.mean(axis=0)
+mean_linear = linear_pred.mean(axis=0)
+mean_lstm = lstm_pred.mean(axis=0)
+
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(hours, mean_actual, marker="o", label="Average Actual")
+ax.plot(hours, mean_linear, marker="o", label="Average Linear Regression")
+ax.plot(hours, mean_lstm, marker="o", label="Average LSTM")
+ax.set_title("Average 12-Hour Forecast Across Test Windows")
+ax.set_xlabel("Forecast Horizon (hours)")
+ax.set_ylabel("Average Soil Moisture (m³/m³)")
+ax.set_xticks(hours)
+ax.grid(alpha=0.3)
+ax.legend()
+fig.tight_layout()
+fig.savefig(FIG_DIR / "09_average_forecast_by_horizon.png", dpi=180)
 plt.close(fig)
 
 print("Samples:", len(x_data))
